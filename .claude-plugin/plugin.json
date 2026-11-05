@@ -6,6 +6,7 @@
   "author": {
     "name": "Nhan Ngo"
   },
+  "repository": "https://github.com/tnt1232007/claude-plugin-human-tasks",
   "license": "MIT",
   "keywords": [
     "tasks",

@@ -17,12 +17,26 @@ One JSON file per task in `~/.claude/human-tasks/` (`%USERPROFILE%\.claude\human
 
 ## Install
 
+At the prompt of a terminal session:
+
+```
+/plugin install human-tasks --marketplace tnt1232007/claude-plugin-human-tasks
+```
+
+From a shell:
+
+```
+claude plugin install human-tasks --marketplace tnt1232007/claude-plugin-human-tasks
+```
+
+In the desktop app: click + next to the prompt box, then Plugins, Add marketplace with `tnt1232007/claude-plugin-human-tasks`, then Add plugin.
+
+For development, add a local clone as the marketplace instead, so an edit loads after `/reload-plugins`:
+
 ```
 claude plugin marketplace add <path to this folder>
 claude plugin install human-tasks@human-tasks
 ```
-
-The marketplace is this folder itself, so an edit here loads after `/reload-plugins`.
 
 ## Develop
 
