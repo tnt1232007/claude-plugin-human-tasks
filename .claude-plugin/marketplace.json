@@ -1,0 +1,14 @@
+{
+  "name": "human-tasks",
+  "description": "A shared checklist of the manual tasks agents hand you",
+  "owner": {
+    "name": "Nhan Ngo"
+  },
+  "plugins": [
+    {
+      "name": "human-tasks",
+      "source": "./",
+      "description": "A shared checklist of the manual tasks agents hand you, grouped by the chat that gave them; you and the agents tick them off"
+    }
+  ]
+}
