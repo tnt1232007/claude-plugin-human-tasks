@@ -90,16 +90,17 @@ test('an agent records tasks; a repeat is its own task with its own time', async
     // Each deploy row carries its own age.
     expect((await ui.find({ type: 'Text', text: /^[0-9]+[smhd]$/, in: 'hit-row:' + deploys[0].id }))?.text).toBe('5m')
     expect((await ui.find({ type: 'Text', text: /^[0-9]+[smhd]$/, in: 'hit-row:' + deploys[1].id }))?.text).toBe('0s')
-    expect(await ui.find({ type: 'Code' })).toBeUndefined()
-
-    await ui.post({ press: `row:${id}` }, { in: `hit-row:${id}` })
-    expect((await ui.find({ type: 'Code' }))?.text).toBe('dcd gatus -Deploy')
-    await ui.post({ press: `row:${id}` }, { in: `hit-row:${id}` })
+    // Each hand-over opens on its first step, both deploys here; a header folds and unfolds its row.
+    const newest = deploys[1].id
+    expect((await ui.findAll({ type: 'Code' })).map(c => c.text)).toEqual(['dcd gatus -Deploy', 'dcd gatus -Deploy'])
+    await ui.post({ press: `row:${newest}` }, { in: `hit-row:${newest}` })
+    expect((await ui.findAll({ type: 'Code' })).length).toBe(1)
+    await ui.post({ press: `row:${newest}` }, { in: `hit-row:${newest}` })
     await ui.unmount()
   }
 })
 
-test('a click anywhere in a row expands it, and prose details read as bullets', async ($, on) => {
+test('a click anywhere in a row folds and unfolds it, and prose details read as bullets', async ($, on) => {
   mock.clock(on, { now: NOW })
   const files = new Map<string, string>()
   world(on, files)
@@ -112,7 +113,9 @@ test('a click anywhere in a row expands it, and prose details read as bullets', 
   const id = idOf(files, 'Deploy gatus')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  // Far right of the region, nowhere near the title's words.
+  // The only open task opens expanded; a click far right of the region, nowhere near the words, folds it.
+  await ui.pointer({ type: 'down', x: 50, y: 0, button: 'left', in: `hit-row:${id}` })
+  expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
   await ui.pointer({ type: 'down', x: 50, y: 0, button: 'left', in: `hit-row:${id}` })
   const md = await ui.find({ type: 'Markdown' })
   expect(md?.text).toBe('- Wait for the restart.\n- Then check the status page.')
@@ -128,7 +131,6 @@ test('ticking a task off saves it as done by you; Done reopens it', async ($, on
   const id = idOf(files, 'Deploy wud')
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await ui.post({ press: `row:${id}` }, { in: `hit-row:${id}` })
   await ui.press({ key: `done-${id}` })
   expect(saved(files)[0].status).toBe('done')
   expect(saved(files)[0].doneBy).toBe('you')
@@ -136,6 +138,8 @@ test('ticking a task off saves it as done by you; Done reopens it', async ($, on
   expect((await ui.find({ type: 'Text', text: /Done$/, in: 'hit-section:done' }))?.text).toBe('  Done')
 
   await ui.post({ press: 'section:done' }, { in: 'hit-section:done' })
+  // Done folded it; unfold it under Done to reopen it.
+  await ui.post({ press: `row:${id}` }, { in: `hit-row:${id}` })
   await ui.press({ key: `reopen-${id}` })
   expect(saved(files)[0].status).toBe('open')
   await ui.unmount()
@@ -223,7 +227,50 @@ test('agents read the list and mark a task done when told', async ($, on) => {
   expect(updated).toContain(`[x] ${id}`)
   expect(updated).toContain('done by agent')
   expect(updated).toContain('Unknown ids: t-nope')
-  expect(text(await $.tool.call({ tool: 'mcp__human-tasks__task_list' }))).toBe('No open tasks.')
+  // The default list keeps what was just settled in sight, under the open ones.
+  const after = text(await $.tool.call({ tool: 'mcp__human-tasks__task_list' }))
+  expect(after).toContain('No open tasks from this chat.')
+  expect(after).toContain("Settled in the last 7 days, newest first (don't hand these over again):")
+  expect(after).toContain(`[x] ${id}  Add the callback URL in Pocket ID`)
+  expect(text(await $.tool.call({ tool: 'mcp__human-tasks__task_list', status: 'open' }))).toBe('No open tasks from this chat.')
+})
+
+test('what the user settled stays settled: agents see it, cannot undo it, and replace only open tasks', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const files = new Map<string, string>()
+  world(on, files)
+  await $.session.start({ cwd: 'D:/Workspace/docker', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__human-tasks__task_add', chat: 'FileFlows port', tasks: [{ title: 'Paste the 4 scripts' }, { title: 'Rewire the flows' }] })
+  const paste = idOf(files, 'Paste the 4 scripts')
+  const rewire = idOf(files, 'Rewire the flows')
+
+  // The user ticks the paste off in the pane (a new hand-over opens on its first step).
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `done-${paste}` })
+  await ui.unmount()
+  expect(JSON.parse(files.get(`${paste}.json`)!).doneBy).toBe('you')
+
+  // An agent reading the default list still sees it, as done by the user.
+  expect(text(await $.tool.call({ tool: 'mcp__human-tasks__task_list' }))).toContain(`[x] ${paste}  Paste the 4 scripts`)
+
+  // It cannot drop or reopen it without force.
+  const refused = text(await $.tool.call({ tool: 'mcp__human-tasks__task_update', ids: [paste], status: 'dropped', note: 'replaced' }))
+  expect(refused).toContain('Refused, the user settled these themselves:')
+  expect(JSON.parse(files.get(`${paste}.json`)!).status).toBe('done')
+
+  // Replacing both: the open one is dropped, the settled one is kept and reported.
+  const added = text(
+    await $.tool.call({ tool: 'mcp__human-tasks__task_add', chat: 'FileFlows port', tasks: [{ title: 'Rewire the flows, new order' }], replaces: [rewire, paste] }),
+  )
+  expect(added).toContain(`Replaced (dropped): ${rewire}`)
+  expect(added).toContain('Not replaced, the user already settled them:')
+  const dropped = JSON.parse(files.get(`${rewire}.json`)!)
+  expect(dropped.status).toBe('dropped')
+  expect(dropped.note).toContain('Replaced by')
+  expect(JSON.parse(files.get(`${paste}.json`)!).status).toBe('done')
+
+  // With force (the user asked), it can reopen.
+  expect(text(await $.tool.call({ tool: 'mcp__human-tasks__task_update', ids: [paste], status: 'open', force: true }))).toContain(`[ ] ${paste}`)
 })
 
 test('each chat sees its own tasks; All chats groups every chat, this one first as New', async ($, on) => {
@@ -284,9 +331,7 @@ test('Clear done deletes the settled tasks after an inline Delete, and keeps the
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   const one = idOf(files, 'One')
   const two = idOf(files, 'Two')
-  await ui.post({ press: `row:${one}` }, { in: `hit-row:${one}` })
   await ui.press({ key: `done-${one}` })
-  await ui.post({ press: `row:${two}` }, { in: `hit-row:${two}` })
   await ui.press({ key: `drop-${two}` })
 
   // Clear done asks inline in the toolbar, never through a dialog.
@@ -298,22 +343,6 @@ test('Clear done deletes the settled tasks after an inline Delete, and keeps the
   await ui.post({ press: 'clear:confirm' }, { in: 'hit-clear:confirm' })
   expect(saved(files).map(t => t.title)).toEqual(['Three'])
   expect(await ui.find({ type: 'Client', key: 'hit-all:clear' })).toBeUndefined()
-  await ui.unmount()
-})
-
-test('Copy puts the task on the clipboard, through the machine where the surface writes none', async ($, on) => {
-  mock.clock(on, { now: NOW })
-  const files = new Map<string, string>()
-  const runs: { argv: string[]; stdin?: string }[] = []
-  world(on, files, 'chat-a', runs)
-  on('ui.copy', () => ({ value: { isCopied: false as const, reason: 'no-clipboard' as const } }))
-  await $.session.start({ cwd: 'D:/Workspace/docker', surface: 'desktop', isInteractive: true })
-  await $.tool.call({ tool: 'mcp__human-tasks__task_add', chat: 'Copy', tasks: [{ title: 'Deploy gatus', command: 'dcd gatus -Deploy', detail: '- Check the dashboard' }] })
-  const id = idOf(files, 'Deploy gatus')
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await ui.post({ press: `row:${id}` }, { in: `hit-row:${id}` })
-  await ui.press({ key: `copy-${id}` })
-  expect(runs.filter(r => r.argv[0] === 'sh').map(r => r.stdin)).toEqual(['Deploy gatus\n\ndcd gatus -Deploy\n\n- Check the dashboard'])
   await ui.unmount()
 })
 
@@ -330,6 +359,17 @@ test('each typed prompt carries the task_add reminder', async ($, on) => {
   expect(seen[0]?.some(c => c.includes('mcp__human-tasks__task_add'))).toBe(true)
 })
 
+test('a skill, typed as a slash command or loaded by the Skill tool, ends with the task_add reminder', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  world(on, new Map())
+  // The engine's own expansion, beneath the plugin: the skill's text as computed.
+  on('skill.prompt', (_, e) => ({ text: e.text }))
+  await $.session.start({ cwd: 'D:/Workspace/docker', surface: 'desktop', isInteractive: true })
+  const r = await $.skill.prompt({ skill: 'docker-new', text: 'Scaffold the service, then hand off.' })
+  expect(r.text.startsWith('Scaffold the service, then hand off.')).toBe(true)
+  expect(r.text).toContain('mcp__human-tasks__task_add')
+})
+
 test('with no surface attached, a recorded task opens no pane and raises no notice', async ($, on) => {
   mock.clock(on, { now: NOW })
   const files = new Map<string, string>()
@@ -339,4 +379,76 @@ test('with no surface attached, a recorded task opens no pane and raises no noti
   const r = await $.tool.call({ tool: 'mcp__human-tasks__task_add', chat: 'Headless', tasks: [{ title: 'Deploy seav' }] })
   expect(text(r)).toContain('Deploy seav')
   expect(opened).toEqual([])
+})
+
+test('the first open task opens expanded, and Done or Skip moves to the next step', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const files = new Map<string, string>()
+  world(on, files)
+  await $.session.start({ cwd: 'D:/Workspace/docker', surface: 'desktop', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__human-tasks__task_add',
+    chat: 'Steps',
+    tasks: [{ title: 'One', command: 'echo one' }, { title: 'Two', command: 'echo two' }, { title: 'Three', command: 'echo three' }],
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const [one, two, three] = ['One', 'Two', 'Three'].map(t => idOf(files, t))
+  expect(await ui.find({ type: 'Button', key: `done-${one}` })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: `done-${two}` })).toBeUndefined()
+  await ui.press({ key: `done-${one}` })
+  expect(await ui.find({ type: 'Button', key: `done-${two}` })).toBeDefined()
+  await ui.press({ key: `drop-${two}` })
+  expect(await ui.find({ type: 'Button', key: `done-${three}` })).toBeDefined()
+  await ui.unmount()
+})
+
+test('values in backticks and fenced blocks in a detail get code blocks of their own', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const files = new Map<string, string>()
+  world(on, files)
+  await $.session.start({ cwd: 'D:/Workspace/docker', surface: 'desktop', isInteractive: true })
+  const detail = ['- Library: directory `/hiv/V/J`, watch off', '- Category `VJ`', '', '```powershell', 'ssh vm-media "ls"', '```'].join('\n')
+  await $.tool.call({ tool: 'mcp__human-tasks__task_add', chat: 'Values', tasks: [{ title: 'Fill Settings', detail }] })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const id = idOf(files, 'Fill Settings')
+  expect(id).toMatch(/^t-/)
+  expect((await ui.findAll({ type: 'Code' })).map(c => c.text)).toEqual(['/hiv/V/J', 'ssh vm-media "ls"'])
+  expect((await ui.findAll({ type: 'Markdown' })).map(m => m.text)).toEqual(['- Library: directory `/hiv/V/J`, watch off', '- Category `VJ`'])
+  await ui.unmount()
+})
+
+test('Ask drafts a /btw side question about the task, keeping what is already typed', async ($, on) => {
+  mock.clock(on, { now: NOW })
+  const files = new Map<string, string>()
+  world(on, files)
+  const fills: { text: string; mode?: string }[] = []
+  let draft = ''
+  on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
+  on('prompt.fill', (_, e) => {
+    fills.push({ text: e.text, mode: e.mode })
+    return { isFilled: true } as never
+  })
+  await $.session.start({ cwd: 'D:/Workspace/docker', surface: 'desktop', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__human-tasks__task_add',
+    chat: 'Deploys',
+    tasks: [{ title: 'Deploy wud', why: 'The new WUD labels only apply after a redeploy.', command: 'dcd wud -Deploy', detail: '- Check the WUD UI after' }],
+  })
+  const id = idOf(files, 'Deploy wud')
+  expect(saved(files)[0].why).toBe('The new WUD labels only apply after a redeploy.')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: `ask-${id}` })
+  expect(fills[0]!.mode).toBe('replace')
+  expect(fills[0]!.text.startsWith('/btw About the task "Deploy wud" from chat "Deploys" (this chat):')).toBe(true)
+  expect(fills[0]!.text).toContain('Why: The new WUD labels only apply after a redeploy.')
+  expect(fills[0]!.text).toContain('Command: dcd wud -Deploy')
+  expect(fills[0]!.text).toContain('- Check the WUD UI after')
+
+  // Something already typed stays: the draft goes after it.
+  draft = 'half a thought'
+  await ui.press({ key: `ask-${id}` })
+  expect(fills[1]!.mode).toBe('append')
+
+  await ui.unmount()
 })

@@ -7,6 +7,8 @@ export type Task = {
   id: string
   title: string
   detail?: string
+  // Why the step is needed, so it reads without the chat that handed it over (and travels with Ask).
+  why?: string
   // The exact shell line, when the task is one: shown as a code block with a copy button.
   command?: string
   // The project the chat ran in; a chat only ever sees its own project's tasks.

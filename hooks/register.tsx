@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, ThemeKey, UiPressArgument } from 'claude-code'
+import type { EngineInterface, Register, ThemeKey } from 'claude-code'
 
 import type { Task, TaskStatus } from '../types'
 import type { Part } from './hit'
@@ -57,7 +57,10 @@ const tick = atom({ plugin: 'human-tasks', key: 'tick' } as const, 0)
 const collapsed = atom({ plugin: 'human-tasks', key: 'collapsed' } as const, {} as Record<string, boolean>, { shape: 'collapsed-1' })
 
 // Beside each of the person's prompts: the rule the long hand-offs forget.
-const REMINDER = `human-tasks: if your answer asks the user to do anything themselves (run a command, deploy, change a setting or UI, a physical step), call ${qualified(TOOL.add)} in this turn with one task per step, before the final answer.`
+const REMINDER = `human-tasks: if your answer asks the user to do anything themselves (run a command, deploy, change a setting or UI, a physical step), call ${qualified(TOOL.add)} in this turn with one task per step, before the final answer. Before handing over again or replacing tasks, read ${qualified(TOOL.list)}: what the user already did is listed there, so hand over only what changed since.`
+// Settled tasks task_list shows by default, so an agent sees what the user already did.
+const RECENT_MS = 7 * 24 * 3_600_000
+const RECENT_SHOWN = 15
 
 const ADD_SCHEMA = {
   type: 'object',
@@ -70,11 +73,26 @@ const ADD_SCHEMA = {
         type: 'object',
         properties: {
           title: { type: 'string', description: 'One short imperative line: "Deploy gatus", "Set the UDR7 DNS to AdGuard".' },
-          command: { type: 'string', description: 'The exact one-line shell command, when the task is one.' },
-          detail: { type: 'string', description: 'Optional: 2-4 short markdown bullets ("- ..."), each one concrete step or check. No paragraphs.' },
+          why: {
+            type: 'string',
+            description:
+              '1-2 sentences: why this step is needed and what it unblocks or risks, so the user (or a side question in another chat) understands it without this conversation. Fill it whenever the reason is not obvious from the title.',
+          },
+          command: { type: 'string', description: 'The exact shell command(s) to paste, when the task is one; several lines allowed. Shown as a code block with a copy button.' },
+          detail: {
+            type: 'string',
+            description:
+              'Optional: 2-4 short markdown bullets ("- ..."), each one concrete step or check. No paragraphs. Put each value the user will paste (path, URL, setting value) in backticks: each gets its own code block with a copy button.',
+          },
         },
         required: ['title'],
       },
+    },
+    replaces: {
+      type: 'array',
+      items: { type: 'string' },
+      description:
+        'Optional: ids of open tasks these new ones supersede (same work, new details); they are dropped with a note pointing here. A task the user already settled is never replaced: hand over only what changed since it.',
     },
   },
   required: ['chat', 'tasks'],
@@ -82,7 +100,11 @@ const ADD_SCHEMA = {
 const LIST_SCHEMA = {
   type: 'object',
   properties: {
-    status: { type: 'string', enum: ['open', 'done', 'all'], description: 'Default open.' },
+    status: {
+      type: 'string',
+      enum: ['open', 'done', 'all'],
+      description: 'Default: open tasks, followed by the ones settled in the last 7 days. open: open only. done: settled only. all: everything.',
+    },
     scope: { type: 'string', enum: ['chat', 'project'], description: 'This chat only (default), or every chat of this project.' },
   },
 }
@@ -92,14 +114,24 @@ const UPDATE_SCHEMA = {
     ids: { type: 'array', items: { type: 'string' }, minItems: 1 },
     status: { type: 'string', enum: ['done', 'open', 'dropped'] },
     note: { type: 'string', description: 'Optional: how it was settled.' },
+    force: {
+      type: 'boolean',
+      description: 'Change a task the user settled themselves. Only when the user asked for that change in their own words; never to replace a task.',
+    },
   },
   required: ['ids', 'status'],
 }
 
-type AddInput = { chat?: string; tasks?: { title?: string; command?: string; detail?: string }[] }
+type AddInput = {
+  chat?: string
+  tasks?: { title?: string; why?: string; command?: string; detail?: string }[]
+  replaces?: string[]
+}
 type ListInput = { status?: 'open' | 'done' | 'all'; scope?: 'chat' | 'project' }
-type UpdateInput = { ids?: string[]; status?: TaskStatus; note?: string }
+type UpdateInput = { ids?: string[]; status?: TaskStatus; note?: string; force?: boolean }
 
+// Settled by the person (from the pane, or an agent told to): an agent never undoes that by itself.
+const settledByUser = (task: Task) => task.status !== 'open' && (task.doneBy ?? 'you') === 'you'
 const lastAsk = (task: Task) => task.asks[task.asks.length - 1]
 const ago = (at: number, now: number) => {
   const minutes = Math.round((now - at) / 60_000)
@@ -141,30 +173,27 @@ async function load($: EngineInterface): Promise<Task[]> {
   return [...cache.values()].map(c => c.task).filter(t => t.root === root)
 }
 
-// $.fs has no delete, so the host's own command removes the files: `del` on Windows, `rm` elsewhere.
-// The pane's text is not selectable, so Copy puts the task on the clipboard: the surface's own first,
-// the machine's clipboard tool where the surface writes none (the desktop app runs on this machine).
-async function copyTask($: EngineInterface, task: Task, surface: UiPressArgument['surface']) {
-  const text = [task.title, task.command, task.detail ? asBullets(task.detail) : undefined].filter(Boolean).join('\n\n')
-  const copied = await $.ui.copy({ text, surface }).catch(() => undefined)
-  let isCopied = copied?.isCopied === true
-  if (!isCopied) {
-    const isWindows = (await $.env.get('OS')) === 'Windows_NT'
-    const argv = isWindows
-      ? ['powershell', '-NoProfile', '-NonInteractive', '-Command', '[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())']
-      : ['sh', '-c', 'pbcopy 2>/dev/null || wl-copy 2>/dev/null || xclip -selection clipboard']
-    const ran = await $.process.run(argv, { stdin: text, timeoutMs: 10_000 }).catch(() => undefined)
-    isCopied = ran?.exitCode === 0
-  }
-  $.ui.toast(isCopied ? 'Copied the task.' : 'Could not reach the clipboard.')
-}
-
 // Nothing to open on with no surface attached (a -p run, a background agent, the desktop app not yet
 // joined): skip quietly rather than raise the engine's no-surface notice.
 async function openPane($: EngineInterface) {
-  if ((await $.session.surfaces()).length === 0) return
+  await expandFirst($)
+  if ((await $.session.surfaces().catch(() => [])).length === 0) return
   await $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
 }
+
+// Done, Done & continue or Skip from a row: settle it, fold it, and unfold the open task after it
+// (else the first left). Done & continue also wakes the chat that handed it over.
+async function settleAndAdvance($: EngineInterface, id: string, status: 'done' | 'dropped', isContinue = false) {
+  const before = openInOrder(await shownTasks($))
+  const at = before.findIndex(t => t.id === id)
+  const changed = await setStatus($, [id], status, 'you')
+  if (isContinue) await notifyAskers($, changed)
+  const rest = before.filter(t => t.id !== id)
+  const next = rest[Math.max(0, at)] ?? rest[rest.length - 1]
+  await update($, expanded, x => ({ ...(x ?? {}), [id]: false, ...(next ? { [next.id]: true } : {}) }))
+}
+
+// $.fs has no delete, so the host's own command removes the files: `del` on Windows, `rm` elsewhere.
 
 async function removeTasks($: EngineInterface, ids: string[]): Promise<number> {
   const safe = ids.filter(id => TASK_ID.test(id))
@@ -231,6 +260,39 @@ async function setStatus($: EngineInterface, ids: string[], status: TaskStatus, 
   return changed
 }
 
+// The person pressed Done & continue: wake each chat that handed the task over, so its agent carries
+// on without being told "done". One message per chat; a chat that is gone is skipped.
+async function notifyAskers($: EngineInterface, settled: Task[]) {
+  const byChat = new Map<string, Task[]>()
+  for (const task of settled) {
+    for (const ask of task.asks) byChat.set(ask.sessionId, [...(byChat.get(ask.sessionId) ?? []), task])
+  }
+  for (const [to, tasks] of byChat) {
+    const lines = tasks.map(t => `- ${t.id} ${t.status === 'dropped' ? 'skipped' : 'done'}: ${t.title}${t.command ? ` (\`${t.command}\`)` : ''}`)
+    const text = `Human tasks settled by the user in the checklist:\n${lines.join('\n')}\nCarry on with what these unblock.`
+    try {
+      // A session can't message itself: its own tasks start a turn here instead.
+      if (to === sessionId) {
+        void $.prompt.submit({ text })
+        continue
+      }
+      const sent = await $.session.send({ to: { sessionId: to }, text })
+      if (!sent.isDelivered) $.ui.toast(`Couldn't tell the other chat: ${sent.reason}`)
+    } catch (error) {
+      // The chat is closed or unknown: the checklist still shows the change.
+      $.ui.toast(`Couldn't tell the other chat: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+}
+
+// Settled within RECENT_MS, newest settled first, at most RECENT_SHOWN.
+function recentSettled(tasks: Task[], now: number) {
+  return tasks
+    .filter(t => t.status !== 'open' && now - (t.doneAt ?? t.createdAt) <= RECENT_MS)
+    .sort((a, b) => (b.doneAt ?? 0) - (a.doneAt ?? 0))
+    .slice(0, RECENT_SHOWN)
+}
+
 function describe(task: Task, now: number) {
   const box = task.status === 'done' ? '[x]' : task.status === 'dropped' ? '[-]' : '[ ]'
   const chat = lastAsk(task)
@@ -238,6 +300,69 @@ function describe(task: Task, now: number) {
   const settled = task.status !== 'open' && task.doneAt ? ` · ${task.status} by ${task.doneBy ?? 'you'} ${ago(task.doneAt, now)}` : ''
   const command = task.command ? ` — \`${task.command}\`` : ''
   return `- ${box} ${task.id}  ${task.title}${command}${where}${settled}${task.note ? ` · note: ${task.note}` : ''}`
+}
+
+// Within a chat: the newest hand-over first, its steps in the order the agent gave them.
+const stepOrder = (a: Task, b: Task) =>
+  (lastAsk(b)?.at ?? 0) - (lastAsk(a)?.at ?? 0) || a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+
+// The open tasks as the pane lists them: this chat's group first, then the other chats, newest first.
+function openInOrder(shown: Task[]) {
+  const groups = new Map<string, { at: number; tasks: Task[] }>()
+  for (const task of shown.filter(t => t.status === 'open')) {
+    const ask = lastAsk(task)
+    if (!ask) continue
+    const group = groups.get(ask.sessionId) ?? { at: 0, tasks: [] }
+    group.at = Math.max(group.at, ask.at)
+    group.tasks.push(task)
+    groups.set(ask.sessionId, group)
+  }
+  return [...groups.entries()]
+    .sort(([a, ga], [b, gb]) => (a === sessionId ? -1 : b === sessionId ? 1 : gb.at - ga.at))
+    .flatMap(([, g]) => g.tasks.sort(stepOrder))
+}
+
+async function shownTasks($: EngineInterface) {
+  const all = await read($, tasksAtom)
+  return (await read($, allChats)) ? all : all.filter(isMine)
+}
+
+// With no open task expanded, the first one is, so the pane opens on what to do next.
+async function expandFirst($: EngineInterface) {
+  const order = openInOrder(await shownTasks($))
+  const open = await read($, expanded)
+  if (order.length === 0 || order.some(t => open[t.id])) return
+  await update($, expanded, x => ({ ...(x ?? {}), [order[0]!.id]: true }))
+}
+
+// A detail split into runs of bullets, each bullet with an inline value (`...`) followed by that
+// value as a code block, which carries the surface's copy button; fenced blocks stay code blocks.
+type DetailPart = { kind: 'text'; text: string } | { kind: 'code'; source: string; language: string }
+function detailParts(detail: string, command?: string): DetailPart[] {
+  const parts: DetailPart[] = []
+  let prose: string[] = []
+  const flush = () => {
+    if (prose.length) parts.push({ kind: 'text', text: prose.join('\n') })
+    prose = []
+  }
+  const fence = /```([\w-]*)\n([\s\S]*?)```/g
+  let at = 0
+  for (const m of [...detail.matchAll(fence), null]) {
+    const text = detail.slice(at, m ? m.index : undefined).trim()
+    for (const line of text ? asBullets(text).split('\n') : []) {
+      prose.push(line)
+      const values = [...line.matchAll(/`([^`\n]+)`/g)].map(v => v[1]!.trim()).filter(v => v.length >= 3 && v !== command)
+      if (values.length === 0) continue
+      flush()
+      for (const source of values) parts.push({ kind: 'code', source, language: 'text' })
+    }
+    if (!m) break
+    flush()
+    parts.push({ kind: 'code', source: m[2]!.replace(/\n$/, ''), language: m[1] || 'text' })
+    at = m.index + m[0].length
+  }
+  flush()
+  return parts
 }
 
 // A detail an agent wrote as prose reads as one bullet per sentence; one already in bullets is kept.
@@ -251,7 +376,30 @@ const asBullets = (text: string) =>
         .map(s => `- ${s}`)
         .join('\n')
 
-// Every pane action, by id: `row:`, `check:`, `done:`, `drop:`, `reopen:` take a task id,
+// Ask: a /btw side question about the task, drafted in the prompt box for the person to finish.
+// /btw answers from this chat's transcript, so a task from another chat carries its own why.
+async function askAbout($: EngineInterface, task: Task) {
+  const ask = lastAsk(task)
+  const isHere = ask?.sessionId === sessionId
+  // /btw is built in everywhere the pane runs, yet the desktop app leaves it out of $.command.list.
+  const lines = [
+    `/btw About the task "${task.title}"${ask ? ` from chat "${ask.chat}"${isHere ? ' (this chat)' : ''}` : ''}:`,
+    task.why ? `Why: ${task.why}` : '',
+    task.command ? `Command: ${task.command}` : '',
+    task.detail ? asBullets(task.detail) : '',
+    ask && !isHere ? `It was handed over in chat "${ask.chat}", which has the full context.` : '',
+    'Question: ',
+  ].filter(Boolean)
+  const draft = lines.join('\n')
+  const box = await $.prompt.read()
+  const filled = box.text.trim()
+    ? await $.prompt.fill({ text: `\n${draft}`, mode: 'append' })
+    : await $.prompt.fill({ text: draft, mode: 'replace' })
+  if (!filled.isFilled) $.ui.toast("Couldn't fill the prompt box: close the dialog and press Ask again.")
+  else $.ui.toast('Drafted a /btw question below; type it and press Enter.')
+}
+
+// Every pane action, by id: `row:`, `check:`, `done:`, `continue:`, `drop:`, `reopen:`, `ask:` take a task id,
 // `chat:` a session id, the rest act on the whole list.
 async function act($: EngineInterface, action: string) {
   const cut = action.indexOf(':')
@@ -276,10 +424,14 @@ async function act($: EngineInterface, action: string) {
   else if (kind === 'check') {
     const task = tasks.find(t => t.id === arg)
     if (task) await setStatus($, [arg], task.status === 'open' ? 'done' : 'open', 'you')
-  } else if (kind === 'done') await setStatus($, [arg], 'done', 'you')
-  else if (kind === 'drop') await setStatus($, [arg], 'dropped', 'you')
+  } else if (kind === 'done') await settleAndAdvance($, arg, 'done')
+  else if (kind === 'continue') await settleAndAdvance($, arg, 'done', true)
+  else if (kind === 'drop') await settleAndAdvance($, arg, 'dropped')
   else if (kind === 'reopen') await setStatus($, [arg], 'open', 'you')
-  else if (action === 'all:check') await setStatus($, openIds, 'done', 'you')
+  else if (kind === 'ask') {
+    const task = all.find(t => t.id === arg)
+    if (task) await askAbout($, task)
+  } else if (action === 'all:check') await setStatus($, openIds, 'done', 'you')
   else if (action === 'all:drop') await setStatus($, openIds, 'dropped', 'you')
   else if (action === 'all:reopen') await setStatus($, tasks.filter(t => t.status !== 'open').map(t => t.id), 'open', 'you')
   else if (action === 'all:clear') await update($, confirmingClear, () => true)
@@ -308,19 +460,21 @@ export const register: Register = on => {
       $.tool.register({
         name: TOOL.add,
         description:
-          'Call this in the same turn whenever you ask the user to do something themselves (run or re-run a command, deploy, change a setting or UI you cannot reach, a physical step): it records each task on this chat’s checklist. A repeat (the same deploy again) is recorded again as its own task, with its own time. Returns the task ids.',
+          'Call this in the same turn whenever you ask the user to do something themselves (run or re-run a command, deploy, change a setting or UI you cannot reach, a physical step): it records each task on this chat’s checklist. A repeat (the same deploy again) is recorded again as its own task, with its own time. When your work changed what an earlier task asks, check task_list first: if the user already did it, add a task for only what changed since (e.g. "re-paste the 2 scripts that changed"), never the whole step again; if it is still open, pass its id in `replaces`. Returns the task ids, and what the user already finished in this chat.',
         inputSchema: ADD_SCHEMA,
         isDeferred: false,
       }),
       $.tool.register({
         name: TOOL.list,
-        description: "Read the user's manual-task checklist (open tasks of this chat by default; scope project for every chat of this project): ids, titles, commands, which chat gave them, done or not. Read it before asking whether something was done, and when the user mentions earlier tasks.",
+        description:
+          "Read the user's manual-task checklist (this chat by default; scope project for every chat of this project): open tasks, then the ones settled in the last 7 days, with ids, titles, commands, which chat gave them, and who settled them when. Read it before asking whether something was done, before handing over a step again or replacing tasks, and when the user mentions earlier tasks. A task missing from the open list may be one the user already finished: look at the settled section before assuming anything.",
         inputSchema: LIST_SCHEMA,
         isDeferred: false,
       }),
       $.tool.register({
         name: TOOL.update,
-        description: 'Mark checklist tasks done (finished), dropped (skipped) or open again, by id. Only when the user says so or you verified it yourself.',
+        description:
+          'Mark checklist tasks done (finished), dropped (skipped) or open again, by id. Only when the user says so or you verified it yourself. A task the user settled is refused unless force is set (the user asked for it); to supersede an open task use task_add `replaces` instead.',
         inputSchema: UPDATE_SCHEMA,
         isDeferred: false,
       }),
@@ -350,8 +504,16 @@ export const register: Register = on => {
     return next({ ...e, context: [...(e.context ?? []), REMINDER] })
   })
 
+  // A slash command skips the reminder above, yet skills (/docker-new, /docker-archive) are where most
+  // hand-offs are written: every skill's text, typed or loaded by the Skill tool, ends with it instead.
+  on('skill.prompt', async ($, e, next) => {
+    const { text } = await next(e)
+    return { text: `${text}\n\n${REMINDER}` }
+  })
+
   on('command.run', { command: 'human-tasks' }, async $ => {
     const tasks = await refresh($)
+    await expandFirst($)
     await $.ui.open({ id: PANE, title: TITLE })
     const open = tasks.filter(t => t.status === 'open' && isMine(t)).length
     return { text: open ? `${open} open task${open === 1 ? '' : 's'} in this chat, listed in the Human tasks pane.` : 'No open tasks in this chat.' }
@@ -373,30 +535,74 @@ export const register: Register = on => {
         id: await newId($),
         title,
         ...(command ? { command } : {}),
+        ...(item.why?.trim() ? { why: item.why.trim() } : {}),
         ...(item.detail?.trim() ? { detail: item.detail.trim() } : {}),
         root,
         asks: [{ sessionId, chat, at: now }],
-        createdAt: now,
+        // One millisecond apart, so the steps keep the order the agent gave them.
+        createdAt: now + lines.length,
         status: 'open',
       }
       await save($, task)
       tasks.push(task)
       lines.push(`${task.id}  ${title}`)
     }
-    await refresh($)
+    // Superseded open tasks go; one the user already settled stays as it is, and the agent is told.
+    const newIds = lines.map(l => l.split(' ')[0]!)
+    const replaced: string[] = []
+    const kept: Task[] = []
+    for (const id of input.replaces ?? []) {
+      const old = tasks.find(t => t.id === id)
+      if (!old || newIds.includes(id)) continue
+      if (old.status !== 'open') kept.push(old)
+      else {
+        await save($, { ...old, status: 'dropped', doneAt: now, doneBy: 'agent', note: `Replaced by ${newIds.join(', ')}` })
+        replaced.push(id)
+      }
+    }
+    const fresh = await refresh($)
+    // A new hand-over opens on its first step.
+    await update($, expanded, x => ({ ...(x ?? {}), [newIds[0]!]: true }))
     void openPane($)
-    return { result: `Recorded on the user's checklist:\n${lines.join('\n')}` }
+    const finished = recentSettled(fresh.filter(t => isMine(t) && !newIds.includes(t.id) && !replaced.includes(t.id)), now)
+    return {
+      result: [
+        `Recorded on the user's checklist:\n${lines.join('\n')}`,
+        replaced.length ? `Replaced (dropped): ${replaced.join(', ')}` : '',
+        kept.length
+          ? `Not replaced, the user already settled them:\n${kept.map(t => describe(t, now)).join('\n')}\nIf a new task repeats one of these, drop it and add one for only what changed since.`
+          : '',
+        finished.length ? `Already settled in this chat (don't hand these over again):\n${finished.map(t => describe(t, now)).join('\n')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    }
   }).catch(($, e, next) => (next.called ? next(e) : { result: `human-tasks failed: ${String(e.tool)}`, isError: true as const }))
 
   on('tool.call', { tool: /^mcp__human-tasks__task_list$/ }, async ($, e) => {
     const input = e as unknown as ListInput
-    const status = input.status ?? 'open'
     const now = await $.clock.now()
-    const tasks = (await refresh($))
-      .filter(t => (status === 'all' ? true : status === 'open' ? t.status === 'open' : t.status !== 'open'))
+    const scoped = (await refresh($))
       .filter(t => input.scope === 'project' || isMine(t))
       .sort((a, b) => (lastAsk(b)?.at ?? 0) - (lastAsk(a)?.at ?? 0))
-    if (tasks.length === 0) return { result: `No ${status === 'all' ? '' : `${status} `}tasks${input.scope === 'chat' ? ' from this chat' : ''}.` }
+    const where = input.scope === 'project' ? '' : ' from this chat'
+    if (!input.status) {
+      // The default: what is left to do, and what the user already did lately.
+      const open = scoped.filter(t => t.status === 'open')
+      const settled = recentSettled(scoped, now)
+      if (open.length === 0 && settled.length === 0) return { result: `No open or recently settled tasks${where}.` }
+      return {
+        result: [
+          open.length ? `${open.length} open task(s), newest first:\n${open.map(t => describe(t, now)).join('\n')}` : `No open tasks${where}.`,
+          settled.length ? `Settled in the last 7 days, newest first (don't hand these over again):\n${settled.map(t => describe(t, now)).join('\n')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      }
+    }
+    const status = input.status
+    const tasks = scoped.filter(t => (status === 'all' ? true : status === 'open' ? t.status === 'open' : t.status !== 'open'))
+    if (tasks.length === 0) return { result: `No ${status === 'all' ? '' : `${status} `}tasks${where}.` }
     return { result: [`${tasks.length} task(s), newest first:`, ...tasks.map(t => describe(t, now))].join('\n') }
   }).catch(($, e, next) => (next.called ? next(e) : { result: `human-tasks failed: ${String(e.tool)}`, isError: true as const }))
 
@@ -404,12 +610,22 @@ export const register: Register = on => {
     const input = e as unknown as UpdateInput
     const status = input.status
     if (!status || !['done', 'open', 'dropped'].includes(status)) return { result: 'status must be done, open or dropped.', isError: true as const }
-    const changed = await setStatus($, input.ids ?? [], status, 'agent', input.note?.trim() || undefined)
-    const missing = (input.ids ?? []).filter(id => !changed.some(t => t.id === id))
     const now = await $.clock.now()
+    const known = await load($)
+    // What the user settled stays settled unless they asked for the change themselves.
+    const guarded = input.force
+      ? []
+      : known.filter(t => (input.ids ?? []).includes(t.id) && settledByUser(t) && t.status !== status)
+    const ids = (input.ids ?? []).filter(id => !guarded.some(t => t.id === id))
+    const changed = await setStatus($, ids, status, 'agent', input.note?.trim() || undefined)
+    const missing = ids.filter(id => !changed.some(t => t.id === id))
     return {
+      ...(guarded.length && changed.length === 0 ? { isError: true as const } : {}),
       result: [
         changed.length ? `Updated:\n${changed.map(t => describe(t, now)).join('\n')}` : 'Nothing updated.',
+        guarded.length
+          ? `Refused, the user settled these themselves:\n${guarded.map(t => describe(t, now)).join('\n')}\nIf your work changed what one asks, add a task for only what changed since. Pass force: true only when the user asked for this change.`
+          : '',
         missing.length ? `Unknown ids: ${missing.join(', ')}` : '',
       ]
         .filter(Boolean)
@@ -533,16 +749,27 @@ export const register: Register = on => {
           </Box>
           {isExpanded && (
             <Box flexDirection="column" paddingLeft="xl" paddingRight="md" paddingBottom="sm" gap="sm">
+              {task.why && <Markdown text={task.why} dimColor />}
               {task.command && <Code source={task.command} language="powershell" />}
-              {task.detail && <Markdown text={asBullets(task.detail)} dimColor />}
+              {task.detail &&
+                detailParts(task.detail, task.command).map((part, i) =>
+                  part.kind === 'text' ? (
+                    <Markdown key={`detail-${task.id}-${i}`} text={part.text} dimColor />
+                  ) : (
+                    <Code key={`value-${task.id}-${i}`} source={part.source} language={part.language} />
+                  ),
+                )}
               {meta.length > 0 && (
                 <Text color={INK.meta} size="footnote" wrap="truncate-end">
                   {meta.join(' · ')}
                 </Text>
               )}
               <Box flexDirection="row" gap="sm">
+                {isOpen && (
+                  <Button key={`continue-${task.id}`} variant="primary" label="Done & continue" onPress={() => void act($, `continue:${task.id}`)} />
+                )}
                 {isOpen ? (
-                  <Button key={`done-${task.id}`} variant="primary" label="Finish" onPress={() => void act($, `done:${task.id}`)} />
+                  <Button key={`done-${task.id}`} label="Done" onPress={() => void act($, `done:${task.id}`)} />
                 ) : (
                   <Button key={`reopen-${task.id}`} label="Reopen" onPress={() => void act($, `reopen:${task.id}`)} />
                 )}
@@ -551,7 +778,7 @@ export const register: Register = on => {
                     <Text color={INK.skip}>Skip</Text>
                   </Button>
                 )}
-                <Button key={`copy-${task.id}`} label="Copy" onPress={press => void copyTask($, task, press.surface)} />
+                <Button key={`ask-${task.id}`} label="Ask" onPress={() => void act($, `ask:${task.id}`)} />
               </Box>
             </Box>
           )}
@@ -612,7 +839,7 @@ export const register: Register = on => {
           return (
             <Box key={`chat-${id}`} flexDirection="column">
               {section(`chat:${id}`, id === sessionId ? 'New' : group.chat, group.tasks.length, isFolded)}
-              {!isFolded && group.tasks.sort((a, b) => (lastAsk(b)?.at ?? 0) - (lastAsk(a)?.at ?? 0)).map(t => row(t))}
+              {!isFolded && group.tasks.sort(stepOrder).map(t => row(t))}
             </Box>
           )
         })}

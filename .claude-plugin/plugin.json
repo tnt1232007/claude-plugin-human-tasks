@@ -1,7 +1,7 @@
 {
   "name": "human-tasks",
   "displayName": "Human Tasks",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A shared checklist of the manual tasks agents hand you, grouped by the chat that gave them; you and the agents tick them off",
   "author": {
     "name": "Nhan Ngo"
